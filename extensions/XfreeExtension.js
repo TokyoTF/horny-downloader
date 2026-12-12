@@ -13,9 +13,12 @@ export default class XfreeExtension {
       vtt_support: false,
       quality_support: ['2160', '1080', '720'],
       patterns: ['https://cdn.xfree.com/*', 'https://thumbs.xfree.com/*'],
-      version: '1.0.0'
+      version: '1.1.0'
     }
     this.extension = new ExtensionExtra(this.config)
+    this.fetchcookie = this.extension.fetchcookies()
+
+    this.originHosts = ['scraper.xfree.com', 'upload.xfree.com']
   }
 
   /**
@@ -50,13 +53,54 @@ export default class XfreeExtension {
   }
 
   /**
-   * Fetch a page. xfree.com sits behind Cloudflare, so when the plain request
-   * hits the "Just a moment" challenge we retry through a real browser window
-   * (Chromium, only available inside the packaged app).
+   * Request a page straight from the origin server, skipping Cloudflare
+   * entirely. The auxiliary hosts answer on the same machine as www.xfree.com,
+   * so the request goes to them while the Host header keeps www.xfree.com:
+   * the origin vhost then serves the real page. node-fetch honours a custom
+   * Host header (undici's global fetch does not), which is why the cookie
+   * client from the base extension is used here.
+   * @param {string} pageUrl
+   * @returns {Promise<{status:number, view:string}|null>}
+   */
+  async fetchFromOrigin(pageUrl) {
+    let pathWithQuery = '/'
+    try {
+      const target = new URL(pageUrl)
+      pathWithQuery = `${target.pathname}${target.search}`
+    } catch {}
+
+    for (const host of this.originHosts) {
+      try {
+        const req = await this.fetchcookie(`https://${host}${pathWithQuery}`, {
+          headers: this.extension.getDefaultHeaders({
+            Cookie: 'have18=1',
+            Host: this.config.prefix_url
+          })
+        })
+        const view = await req.text()
+
+        if (req.ok && !view.includes('Just a moment') && !view.includes('challenge-platform')) {
+          return { status: req.status, view }
+        }
+      } catch {
+        // Try the next origin host.
+      }
+    }
+
+    return null
+  }
+
+  /**
+   * Fetch a page. The plain request is tried first; when Cloudflare answers
+   * with its "Just a moment" challenge the same URL is requested from the
+   * origin server. A real browser window is only the last resort.
    * @param {string} pageUrl
    * @returns {Promise<{status:number, view:string}|null>} null when CF blocked us and no fallback exists
    */
   async fetchPageWithFallback(pageUrl) {
+    const challenged = (view) =>
+      view.includes('Just a moment') || view.includes('challenge-platform')
+
     let status = 0
     let view = ''
 
@@ -70,7 +114,14 @@ export default class XfreeExtension {
       status = 0
     }
 
-    if (status === 403 || view.includes('Just a moment') || view.includes('challenge-platform')) {
+    if (status === 403 || challenged(view)) {
+      const originPage = await this.fetchFromOrigin(pageUrl)
+      if (originPage && originPage.status !== 403 && !challenged(originPage.view)) {
+        return originPage
+      }
+    }
+
+    if (status === 403 || challenged(view)) {
       let proxyResp
       try {
         proxyResp = await this.extension.cloudflareFetch(pageUrl)

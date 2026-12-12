@@ -13,9 +13,11 @@ export default class HqpornerExtension {
       quality_support: ['2160', '1080', '720', '480', '360'],
       patterns: ['https://*.mydaddy.cc/*', 'https://*.bigcdn.cc/*'],
       referer_url: 'https://mydaddy.cc/',
-      version: '1.0.0'
+      version: '1.1.0'
     }
     this.extension = new ExtensionExtra(this.config)
+
+    this.originHosts = ['fastporndelivery.hqporner.com', 'fastmobileporndelivery.hqporner.com']
   }
 
   /**
@@ -49,6 +51,54 @@ export default class HqpornerExtension {
     return null
   }
 
+  /**
+   * Fetch the video page. The main domain is tried first; when Cloudflare
+   * answers with its "Just a moment" challenge the same path is retried on the
+   * origin subdomains, which are not behind Cloudflare.
+   * @param {string} pageUrl - Canonical video page URL
+   * @returns {Promise<{status:number, view:string}|null>} Page payload, or null when every host failed
+   */
+  async fetchVideoPage(pageUrl) {
+    let pathWithQuery = '/'
+    try {
+      const parsed = new URL(pageUrl)
+      pathWithQuery = `${parsed.pathname}${parsed.search}`
+    } catch {}
+
+    const candidates = [
+      pageUrl,
+      ...this.originHosts.map((host) => `https://${host}${pathWithQuery}`)
+    ]
+
+    let lastStatus = 0
+
+    for (const candidate of candidates) {
+      try {
+        const req = await fetch(candidate, {
+          headers: this.extension.getDefaultHeaders()
+        })
+        const view = await req.text()
+
+        if (req.status === 404) return { status: 404, view }
+        lastStatus = req.status
+
+        const challenged = view.includes('Just a moment') || view.includes('challenge-platform')
+        if (req.ok && !challenged) {
+          return { status: req.status, view }
+        }
+      } catch {
+        // Host unreachable: move on to the next candidate.
+      }
+    }
+
+    this.extension.log('error', 'Could not fetch the video page from hqporner or its origin hosts', {
+      code: 'PAGE_FETCH_FAILED',
+      status: lastStatus || 403,
+      url: pageUrl
+    })
+    return null
+  }
+
   async extract(url) {
     const pageUrl = this.buildVideoPageUrl(url)
 
@@ -60,14 +110,13 @@ export default class HqpornerExtension {
       return
     }
 
-    const req = await fetch(pageUrl, {
-      headers: this.extension.getDefaultHeaders()
-    })
+    const page = await this.fetchVideoPage(pageUrl)
+    if (!page) return
 
-    const view = await req.text()
+    const view = page.view
     const $ = this.extension.cherrio(view)
 
-    if (req.status === 404) {
+    if (page.status === 404) {
       this.extension.log('error', 'The Video is Deleted', {
         code: 'VIDEO_DELETED',
         status: 404,
@@ -100,7 +149,7 @@ export default class HqpornerExtension {
     if (!iframeSrc) {
       this.extension.log('error', 'Could not find the player on this page', {
         code: 'PLAYER_NOT_FOUND',
-        status: req.status,
+        status: page.status,
         url: pageUrl
       })
       return
@@ -153,7 +202,7 @@ export default class HqpornerExtension {
         .trim(),
       time: time_video,
       thumb,
-      status: req.status,
+      status: page.status,
       force_type: 'video/mp4'
     })
   }
