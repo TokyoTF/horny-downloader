@@ -13,19 +13,59 @@ export default class PimpbunnyExtension {
       quality_support: ['1440', '1080', '720', '480', '360'],
       patterns: ['https://*.pimpbunny.com/*'],
       referer_url: 'https://pimpbunny.com/',
-      version: '1.2.0'
+      version: '1.3.0'
     }
     this.extension = new ExtensionExtra(this.config)
+    this.fetchcookie = this.extension.fetchcookies()
+
+    this.originHosts = ['upload.pimpbunny.com', 'upload-bypass.pimpbunny.com']
+  }
+
+  /**
+   * Fetch the video page. The main domain is tried first; when Bunny Shield
+   * answers with its "Establishing a secure connection" challenge the same
+   * path is retried on the origin hosts.
+   * @param {string} videoId - Video slug taken from the URL
+   * @returns {Promise<{status:number, view:string}|null>} Page payload, or null when every host failed
+   */
+  async fetchVideoPage(videoId) {
+    const shielded = (view) =>
+      view.includes('bunny-shield') || view.includes('Establishing a secure connection')
+    const path = `/videos/${videoId}`
+
+    try {
+      const req = await fetch(`https://${this.config.prefix_url}${path}`, {
+        headers: this.extension.getDefaultHeaders()
+      })
+      const view = await req.text()
+      if (req.ok && !shielded(view)) return { status: req.status, view }
+    } catch {}
+
+    for (const host of this.originHosts) {
+      try {
+        const req = await this.fetchcookie(`http://${host}${path}`, {
+          headers: this.extension.getDefaultHeaders({ Host: this.config.prefix_url })
+        })
+        const view = await req.text()
+        if (req.ok && !shielded(view)) return { status: req.status, view }
+      } catch {}
+    }
+
+    this.extension.log('error', 'Could not fetch the video page from pimpbunny or its origin hosts', {
+      code: 'PAGE_FETCH_FAILED',
+      status: 403,
+      url: `https://${this.config.prefix_url}${path}`
+    })
+    return null
   }
 
   async extract(url) {
     const videoId = this.extension.extractVideoId(url)
 
-    const req = await fetch(`https://${this.config.prefix_url}/videos/${videoId}`, {
-      headers: this.extension.getDefaultHeaders()
-    })
+    const page = await this.fetchVideoPage(videoId)
+    if (!page) return
 
-    const view = await req.text()
+    const view = page.view
     const $ = this.extension.cherrio(view)
 
     const title_video = $('meta[property="og:title"]').attr('content')
@@ -88,7 +128,7 @@ export default class PimpbunnyExtension {
       title: title_video,
       time: time_video,
       thumb: thumb_video,
-      status: req.status,
+      status: page.status,
       force_type: 'video/mp4'
     })
   }
